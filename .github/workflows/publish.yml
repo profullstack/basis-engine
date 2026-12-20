@@ -1,0 +1,101 @@
+# Publish an explicitly bumped version only after the existing CI gates pass.
+# Re-running is safe: an already published version is skipped.
+name: npm publish
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - package.json
+  pull_request:
+    paths:
+      - .github/workflows/publish.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      # Node 22.18+ runs the TypeScript sources directly via type stripping,
+      # which is how the test suite avoids a build step.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run typecheck
+      - run: pnpm test
+      - run: pnpm run build
+
+  publish:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Skip if this version is already published
+        id: published
+        run: |
+          node --input-type=module <<'JS'
+          import { readFileSync, appendFileSync } from 'node:fs'
+          const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
+          if (pkg.name !== '@profullstack/basis-engine' || pkg.private || !pkg.version) {
+            throw new Error('Expected a public @profullstack/basis-engine package with a version')
+          }
+          const url = 'https://registry.npmjs.org/' + encodeURIComponent(pkg.name) + '/' + encodeURIComponent(pkg.version)
+          const response = await fetch(url)
+          if (response.status !== 404 && !response.ok) throw new Error('npm registry lookup failed: ' + response.status)
+          if (response.ok) {
+            const published = await response.json()
+            if (published.name !== pkg.name || published.version !== pkg.version) throw new Error('Unexpected npm metadata')
+          }
+          appendFileSync(process.env.GITHUB_OUTPUT, 'already=' + response.ok + '\n')
+          JS
+      - name: Install
+        if: steps.published.outputs.already == 'false'
+        run: pnpm install --frozen-lockfile
+      - name: Build
+        if: steps.published.outputs.already == 'false'
+        run: pnpm run build
+      - name: Publish
+        if: steps.published.outputs.already == 'false'
+        run: npm publish --access public --provenance
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Confirm registry publication
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          for _ in $(seq 1 36); do
+            if [ "$(npm view "@profullstack/basis-engine@$VERSION" version 2>/dev/null)" = "$VERSION" ]; then
+              echo "@profullstack/basis-engine@$VERSION is on the registry"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Registry does not report @profullstack/basis-engine@$VERSION"
+          exit 1
